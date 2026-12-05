@@ -972,6 +972,9 @@ async function dispatchWorker(args = {}) {
   const setup = String(args.setup || 'run').trim();
   const objective = String(args.objective || '').trim() || rawSpec.slice(0, 200);
   const baseBranch = args.base_branch != null ? String(args.base_branch).trim() : '';
+  const model = String(args.model || '').trim();
+  const effort = String(args.effort || '').trim();
+  const surface = String(args.surface || '').trim();
   const runIdProvided = args.run_id != null && String(args.run_id).trim() !== '';
   let runId = runIdProvided ? String(args.run_id).trim() : '';
 
@@ -1123,6 +1126,9 @@ async function dispatchWorker(args = {}) {
     if (worktree === 'new-top-level') wtArgv.push('--no-parent');
     if (setup) wtArgv.push('--setup', setup);
     if (baseBranch) wtArgv.push('--base-branch', baseBranch);
+    if (model) wtArgv.push('--model', model);
+    if (effort) wtArgv.push('--effort', effort);
+    if (surface) wtArgv.push('--surface', surface);
 
     const wtRes = await runJson(wtArgv, { timeoutMs: WORKER_START_TIMEOUT_MS });
     steps.push({ step: 'worktree-create', ...wtRes });
@@ -1141,6 +1147,7 @@ async function dispatchWorker(args = {}) {
       pick(wr, 'agentTerminalHandle') ||
       pick(wr.startupTerminal, 'handle') ||
       pick(wr, 'handle') ||
+      (wr.launch?.outcome?.kind === 'terminal' ? pick(wr.launch.outcome, 'handle') : undefined) ||
       '';
     worktreePath = pick(wr, 'path') || pick(wr.worktree, 'path') || null;
     worktreeId = pick(wr, 'id') || null;
@@ -1672,6 +1679,9 @@ const TOOLS = [
         },
         setup: { type: 'string', description: 'For dispatch: run | skip | inherit' },
         baseBranch: { type: 'string', description: 'For dispatch: git base ref' },
+        model: { type: 'string', description: 'For dispatch: agent model id (e.g. gpt-6-luna for Codex)' },
+        effort: { type: 'string', description: 'For dispatch: model reasoning effort (e.g. high); requires model' },
+        surface: { type: 'string', description: 'For dispatch: agent surface chat | terminal (default follows Orca user setting)' },
         // shared ids
         runId: {
           type: 'string',
@@ -1878,6 +1888,9 @@ async function callToolUnlocked(op, a) {
       run_id: a.runId,
       setup: a.setup,
       base_branch: a.baseBranch,
+      model: a.model,
+      effort: a.effort,
+      surface: a.surface,
     });
   }
 
