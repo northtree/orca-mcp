@@ -16,7 +16,8 @@ Optional diagnostics (compact default: version, versionOk, statusProbe.ok, defau
 
 | await `summary.status` | Action |
 |------------------------|--------|
-| empty / timeout (active|idle) | Call `await` again — **normal** early; watch `liveness` + `emptyWindowsConsecutive` |
+| empty / timeout (active|idle) | Call `await` again — **normal** early when `worker_started=true`; watch `liveness` + `emptyWindowsConsecutive` |
+| empty + `worker_started=false` (`launch_unknown`) | Call `retry-launch` with `operationId` once — do **not** start a duplicate dispatch or loop retries |
 | empty + liveness=stalled | `check --peek` → optional ping → `release` + report owner (**stop-condition**) |
 | question | `cli` → `orchestration reply --id … --body … --json`, then `await` + `ack` |
 | escalation | `cli` → `orchestration reply` (bridge dual-routes onto `dispatch:<id>`), then `await` + `ack`; prefer `orchestration ask` for back-and-forth |
@@ -40,6 +41,13 @@ next.action is a **hint**. Prefer summary.status when they disagree. On empty wi
 - Two coordinators on one bridge no longer fence each other when they use separate OAuth tokens.
 - Keep-list (worktree path/id + dispatch_id + terminal_handle) is yours; do not copy foreign inventory into it.
 - await may report foreign_messages — never release those; next.action never targets foreign dispatch_id.
+
+## Projects & launch-unknown recovery
+
+- **Auto-clone:** Passing repo as owner/repo, name:owner/repo, or https://github.com/owner/repo auto-clones https://github.com/<owner>/<repo>.git into ORCA_BRIDGE_PROJECTS_DIR (default ~/code/<repo>) before run-create, or runs git pull --ff-only if already present and clean, then passes path:<localPath> to Orca. Private repos fail over unauthenticated HTTPS — clone on the host first or run project-add once host credentials exist.
+- **`project-add`:** orca{action:"project-add",repo:"owner/repo"} — pre-clone (or ff-only pull if clean) a GitHub repo into ORCA_BRIDGE_PROJECTS_DIR.
+- **`list-projects`:** orca{action:"list-projects"} — read-only inventory of local git checkouts under ORCA_BRIDGE_PROJECTS_DIR (tier: status).
+- **`retry-launch`:** If dispatch fails at worktree-create with launch.outcome=unknown (or empty await reports worker_started=false + launch_unknown), do NOT start a duplicate dispatch. Recover once with orca{action:"retry-launch",operationId:"<id>",runId?}; if retry-launch succeeds, re-await the original runId; if unknown again, report to owner and do not loop.
 
 ## Brief template (`spec`)
 

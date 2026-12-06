@@ -94,6 +94,8 @@ MCP clients cannot natively control Orca. Shelling out to the CLI works only whe
   - `dispatch` — create worktree / inject agent + auto `worker_done` contract
   - `await` — poll orchestration inbox (empty/timeout = re-call, not failure)
   - `release` — settle worker (safe against coordinator-sender close)
+  - `project-add` / `list-projects` — clone (or ff-only pull) GitHub `owner/repo` checkouts into `~/code` and list local projects
+  - `retry-launch` — recover an unknown-outcome worktree launch (`--retry-launch <operationId>`)
   - `guide` — coordinator discipline (also in [`COORDINATOR.md`](./COORDINATOR.md))
   - `check` / `cli` — lower-level inbox + raw CLI (with handoff guards)
 - **Capability toolsets** (`status` / `dispatch` / `admin`) — opt-in restriction via env/flag; **default = all enabled**
@@ -227,6 +229,7 @@ Cascade → MCP servers → add a stdio server with the **Standard config** fiel
 | `ORCA_BRIDGE_TOKEN` | **yes** (≥16 chars) | Master token — proves the local host may drive the bridge (same secret HTTP mode uses) |
 | `ORCA_CLI_COMMAND` | no | Override `orca` binary (Linux headless often `orca-ide`) |
 | `ORCA_BRIDGE_DEFAULT_REPO` | no | Default `--repo` for `dispatch` |
+| `ORCA_BRIDGE_PROJECTS_DIR` | no | Absolute base directory for auto-cloned `owner/repo` checkouts (default `~/code`) |
 | `ORCA_BRIDGE_DEFAULT_AGENT` | no | Default agent (default `omp`) |
 | `ORCA_BRIDGE_SENDER_TERMINAL` / `ORCA_BRIDGE_FROM` | no | Pin orchestration sender handle |
 | `ORCA_BRIDGE_SENDER_TITLE` | no | Title for auto-created coordinator tabs |
@@ -363,7 +366,8 @@ Runtime/version gates run **lazily** inside `dispatch` / `await` / `release` (se
 
 | `await` summary.status | Meaning |
 | --- | --- |
-| empty / timeout (active\|idle) | Re-call `await` — normal early; watch `liveness` |
+| empty / timeout (active\|idle) | Re-call `await` — normal early when `worker_started=true`; watch `liveness` |
+| empty + `worker_started=false` (`launch_unknown`) | Call `retry-launch` with `operationId` once; do not duplicate dispatch |
 | empty + liveness=stalled | Stop-condition: peek → ping → release + report |
 | question | Reply via `cli` → `orchestration reply`, then await + ack |
 | escalation | Reply via `cli` → `orchestration reply` (dual-routes onto `dispatch:<id>`), then await + ack; prefer `ask` for back-and-forth |
@@ -409,6 +413,17 @@ Orca command (passing it is `invalid_argument` from the CLI and
 `--enter` is already on the exact-form allowlist for `terminal send`. Ownership
 still fails closed (`handle_not_owned` on a foreign handle).
 
+### Projects (auto-clone) & `retry-launch` recovery
+
+When `action="dispatch"` receives a GitHub `owner/repo` selector (`owner/repo`, `name:owner/repo`, or `https://github.com/owner/repo`, including via `ORCA_BRIDGE_DEFAULT_REPO`), the bridge provisions the checkout **before `run-create`** so a missing or inaccessible repo never burns a run or task:
+
+- **Auto-clone / fast-forward pull:** missing repos are cloned from the constructed unauthenticated URL `https://github.com/<owner>/<repo>.git` into `ORCA_BRIDGE_PROJECTS_DIR/<repo>` (default `~/code/<repo>`). Existing checkouts verify `remote.origin.url` matches (refusing with `project_remote_mismatch` without touching anything on mismatch) and run `git pull --ff-only` when the working tree is clean (pull failures are reported in `pullError` without failing dispatch). Dispatch then passes `path:<localPath>` to Orca and echoes `repo_resolved` + `project` on success. `path:` and `id:` selectors keep existing behavior unchanged.
+- **Private repos:** unauthenticated HTTPS clones fail on private repos — clone the repository on the host first (into `~/code/<repo>`) or configure host git credentials and run `project-add`. The bridge never accepts or logs tokens/credentials.
+- **`project-add` / `list-projects`:**
+  - `orca{ "action": "project-add", "repo": "owner/repo" }` (`dispatch` tier) clones or ff-only pulls a repo into `ORCA_BRIDGE_PROJECTS_DIR`.
+  - `orca{ "action": "list-projects" }` (`status` tier, read-only) scans immediate subdirectories under `ORCA_BRIDGE_PROJECTS_DIR` and reports `{ repo, owner, path, remote, branch, commit }` for each git checkout.
+- **Launch-unknown & `retry-launch`:** if `worktree create` fails with an unknown launch outcome (e.g. `agent_session_operation_unknown` / `--retry-launch <operationId>`), `dispatch` returns a structured `launch` block and records it for the run; empty `await` responses distinguish `worker_started: true` (running, keep awaiting) from `worker_started: false` + `launch_unknown` (never confirmed started) and `worker_started: null` (`unknown_to_bridge`). Recover once with `orca{ "action": "retry-launch", "operationId": "<id>", "runId": "<runId>" }` (`dispatch` tier) instead of starting a duplicate dispatch; on success re-await the original `runId`, and if still unknown report to the owner without looping.
+
 ---
 
 ## Environment
@@ -420,7 +435,8 @@ still fails closed (`handle_not_owned` on a foreign handle).
 | `ORCA_BRIDGE_REDIRECT_ALLOW` | HTTP only. Comma-separated allowed `redirect_uri` prefixes |
 | `ORCA_CLI_COMMAND` | Override `orca` binary (Linux often `orca-ide`) |
 | `ORCA_BRIDGE_DEFAULT_AGENT` | Default agent for `dispatch` (default `omp`) |
-| `ORCA_BRIDGE_DEFAULT_REPO` | Default `--repo` (`path:…` / `name:…`) |
+| `ORCA_BRIDGE_DEFAULT_REPO` | Default `--repo` (`path:…` / `name:…` / `owner/repo`) |
+| `ORCA_BRIDGE_PROJECTS_DIR` | Absolute base directory for auto-cloned `owner/repo` checkouts (default `~/code`) |
 | `ORCA_BRIDGE_SENDER_TERMINAL` / `ORCA_BRIDGE_FROM` | Pin a live terminal as orchestration sender |
 | `ORCA_BRIDGE_SENDER_TITLE` | Title for auto-created coordinator tabs |
 | `ORCA_BRIDGE_SENDER_SHARED` | `1` = force all clients onto the env pin (disables multi-coordinator isolation) |
@@ -455,8 +471,8 @@ The multiplexed `orca` tool is still one MCP name (no renames — agents keep wo
 
 | Tier | Actions / surfaces |
 | --- | --- |
-| `status` | `health`, `guide`, `check`; read-only `cli` prefixes (`status`, `worktree list/show`, `terminal list/read`, `orchestration check/worker-show/worker-read/dispatch-show`, `skills get`) |
-| `dispatch` | `dispatch`, `await`, `release`; `cli` → `orchestration reply`, `terminal close` |
+| `status` | `health`, `guide`, `check`, `list-projects`; read-only `cli` prefixes (`status`, `worktree list/show`, `terminal list/read`, `orchestration check/worker-show/worker-read/dispatch-show`, `skills get`) |
+| `dispatch` | `dispatch`, `await`, `release`, `project-add`, `retry-launch`; `cli` → `orchestration reply`, `terminal close` |
 | `admin` | Remaining raw `cli` (admin prefixes: `terminal send`, `worktree create/rm`, …) and any unlisted argv |
 
 Mapping lives in one module: [`lib/toolsets.mjs`](./lib/toolsets.mjs) (`ACTION_TIERS` + `CLI_PREFIX_TIERS`).
