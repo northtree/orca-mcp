@@ -1,6 +1,6 @@
 {
   "name": "orca-mcp",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "description": "External MCP server for controlling Orca (worktrees, sessions, orchestration)",
   "type": "module",
   "mcpName": "io.github.buildcontext/orca-mcp",
@@ -48,6 +48,7 @@
     "lib/await-lifecycle.mjs",
     "lib/await-summary.mjs",
     "lib/project-repos.mjs",
+    "lib/retry-launch.mjs",
     "lib/orch-isolation.mjs",
     "lib/security-core.mjs",
     "lib/runtime-guard.mjs",

@@ -174,6 +174,12 @@ import {
   bindHttpRequestAbort,
 } from './lib/await-lifecycle.mjs';
 import { hardenIsolatedWorktree, inferExpectedGitdir } from './lib/worktree-acl.mjs';
+import {
+  OPERATION_ID_RE,
+  formatOrcaRepoArg,
+  buildWorktreeCreateArgv,
+  resolveRetryLaunchArgv,
+} from './lib/retry-launch.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -1592,9 +1598,14 @@ async function markWorkerCapPurge(dispatchId) {
  *   → orchestration dispatch --inject → terminal send --enter → liveness probe
  *   → optional send --text … --enter + empty --enter recovery (TUI draft buffer)
  */
-const OPERATION_ID_RE = /^[A-Za-z0-9:_-]{1,128}$/;
-
-function buildWorktreeLaunchUnknownFailure({ wtRes, runId, taskId, steps, baseError }) {
+function buildWorktreeLaunchUnknownFailure({
+  wtRes,
+  runId,
+  taskId,
+  steps,
+  baseError,
+  launchContext = null,
+}) {
   const launchUnknown = extractLaunchUnknown(wtRes);
   if (!launchUnknown) return null;
   const opId = launchUnknown.operationId || null;
@@ -1603,7 +1614,10 @@ function buildWorktreeLaunchUnknownFailure({ wtRes, runId, taskId, steps, baseEr
     ? {
         action: 'retry-launch',
         operationId: opId,
-        via: `orca{action:"retry-launch",operationId:"${opId}"}`,
+        ...(runId ? { runId } : {}),
+        via: runId
+          ? `orca{action:"retry-launch",operationId:"${opId}",runId:"${runId}"}`
+          : `orca{action:"retry-launch",operationId:"${opId}"}`,
       }
     : null;
   const launch = {
@@ -1617,6 +1631,7 @@ function buildWorktreeLaunchUnknownFailure({ wtRes, runId, taskId, steps, baseEr
     taskId,
     clientKey: currentClientKey(),
     launch,
+    launchContext,
   });
   return {
     ok: false,
@@ -1629,7 +1644,7 @@ function buildWorktreeLaunchUnknownFailure({ wtRes, runId, taskId, steps, baseEr
     next: {
       action: 'retry_launch',
       detail: opId
-        ? `Worktree launch outcome is unknown — the worker may or may not have started. Retry the same launch with orca{action:"retry-launch",operationId:"${opId}"}; do not start a duplicate dispatch until the retry result is known.`
+        ? `Worktree launch outcome is unknown — the worker may or may not have started. Retry the same launch with ${retry.via}; do not start a duplicate dispatch until the retry result is known.`
         : 'Worktree launch outcome is unknown — the worker may or may not have started. Inspect the host / Orca worktree list before starting a duplicate dispatch.',
       operationId: opId,
     },
@@ -1800,11 +1815,12 @@ async function dispatchWorker(args = {}) {
   let worktreeId = null;
   let workerLaunchCommand = null;
 
+  const wtName = name || autoName('ha');
   const isolationPlan = planIsolatedAgentPlacement(
     {
       worktree,
       agent,
-      name: name || autoName('ha'),
+      name: wtName,
       repo: repo || '',
       setup,
       baseBranch,
@@ -1857,6 +1873,16 @@ async function dispatchWorker(args = {}) {
           taskId,
           steps,
           baseError: 'worktree create (no --agent; worker-uid path) failed',
+          launchContext: {
+            agent,
+            name: wtName,
+            repo: formatOrcaRepoArg(repo),
+            worktree,
+            setup,
+            baseBranch,
+            isolated: true,
+            argv: [...wtArgv],
+          },
         });
         if (launchFailure) return launchFailure;
         return {
@@ -1993,16 +2019,16 @@ async function dispatchWorker(args = {}) {
         steps,
       };
     }
-    const wtArgv = [
-      'worktree', 'create',
-      '--name', name || autoName('ha'),
-      '--agent', agent,
-      '--repo', repo.includes(':') ? repo : (repo.startsWith('/') ? `path:${repo}` : repo),
-      '--json',
-    ];
-    if (worktree === 'new-top-level') wtArgv.push('--no-parent');
-    if (setup) wtArgv.push('--setup', setup);
-    if (baseBranch) wtArgv.push('--base-branch', baseBranch);
+    const repoArg = formatOrcaRepoArg(repo);
+    const wtArgv = buildWorktreeCreateArgv({
+      name: wtName,
+      agent,
+      repo: repoArg,
+      worktree,
+      setup,
+      baseBranch,
+      isolated: false,
+    });
 
     const wtRes = await runJson(wtArgv, { timeoutMs: WORKER_START_TIMEOUT_MS });
     steps.push({ step: 'worktree-create', ...wtRes });
@@ -2013,6 +2039,16 @@ async function dispatchWorker(args = {}) {
         taskId,
         steps,
         baseError: 'worktree create --agent failed',
+        launchContext: {
+          agent,
+          name: wtName,
+          repo: repoArg,
+          worktree,
+          setup,
+          baseBranch,
+          isolated: false,
+          argv: [...wtArgv],
+        },
       });
       if (launchFailure) return launchFailure;
       return {
@@ -2675,20 +2711,50 @@ async function retryLaunch(args = {}) {
       detail: 'operationId is required and must match ^[A-Za-z0-9:_-]{1,128}$.',
     };
   }
+  const runId = args.run_id != null && String(args.run_id).trim() !== '' ? String(args.run_id).trim() : null;
+  const taskId = args.task_id != null && String(args.task_id).trim() !== '' ? String(args.task_id).trim() : null;
+  const ck = currentClientKey();
+
+  const storedLaunch = dispatchRegistry.findLaunchUnknown({
+    runId,
+    taskId,
+    operationId,
+    clientKey: ck,
+  });
+  const effectiveRunId = runId || storedLaunch?.runId || null;
+  const effectiveTaskId = taskId || storedLaunch?.taskId || null;
+
+  const plan = resolveRetryLaunchArgv({
+    operationId,
+    storedContext: storedLaunch?.launchContext || null,
+    overrides: {
+      agent: args.agent,
+      repo: args.repo,
+      name: args.name,
+      setup: args.setup,
+      worktree: args.worktree,
+      baseBranch: args.base_branch ?? args.baseBranch,
+    },
+  });
+  if (!plan.ok) {
+    return {
+      ok: false,
+      error: plan.error,
+      detail: plan.detail,
+      ...(effectiveRunId ? { run_id: effectiveRunId } : {}),
+      ...(effectiveTaskId ? { task_id: effectiveTaskId } : {}),
+    };
+  }
+
   try {
     await ensureRuntimeReady();
   } catch (e) {
     return runtimeGuardRejection(e);
   }
-  const runId = args.run_id != null && String(args.run_id).trim() !== '' ? String(args.run_id).trim() : null;
-  const taskId = args.task_id != null && String(args.task_id).trim() !== '' ? String(args.task_id).trim() : null;
 
-  const res = await runJson(
-    ['worktree', 'create', '--retry-launch', operationId, '--json'],
-    { timeoutMs: WORKER_START_TIMEOUT_MS },
-  );
+  const res = await runJson(plan.argv, { timeoutMs: WORKER_START_TIMEOUT_MS });
   if (!envOk(res)) {
-    const dead = maybeDeadRuntime(res, { stage: 'retry-launch', runId });
+    const dead = maybeDeadRuntime(res, { stage: 'retry-launch', runId: effectiveRunId });
     if (dead) return dead;
   }
 
@@ -2710,13 +2776,13 @@ async function retryLaunch(args = {}) {
 
   let next;
   if (envOk(res) && !stillUnknown) {
-    dispatchRegistry.clearLaunchUnknown({ runId, operationId, clientKey: currentClientKey() });
+    dispatchRegistry.clearLaunchUnknown({ runId: effectiveRunId, operationId, clientKey: ck });
     next = {
-      action: runId ? 'await' : 'await_original_run',
-      detail: runId
-        ? `Launch retry succeeded. Re-await the original runId (${runId}) with orca{action:"await",runId:"${runId}",waitMs:45000}.`
+      action: effectiveRunId ? 'await' : 'await_original_run',
+      detail: effectiveRunId
+        ? `Launch retry succeeded. Re-await the original runId (${effectiveRunId}) with orca{action:"await",runId:"${effectiveRunId}",waitMs:45000}.`
         : 'Launch retry succeeded. Re-await the original runId from the dispatch response.',
-      ...(runId ? { run_id: runId } : {}),
+      ...(effectiveRunId ? { run_id: effectiveRunId } : {}),
     };
   } else if (stillUnknown) {
     next = {
@@ -2736,8 +2802,8 @@ async function retryLaunch(args = {}) {
 
   return {
     ...res,
-    ...(runId ? { run_id: runId } : {}),
-    ...(taskId ? { task_id: taskId } : {}),
+    ...(effectiveRunId ? { run_id: effectiveRunId } : {}),
+    ...(effectiveTaskId ? { task_id: effectiveTaskId } : {}),
     launch: {
       outcome,
       operationId,
@@ -2911,24 +2977,47 @@ const TOOLS = [
             'worker_done contract is auto-appended by the bridge.',
         },
         objective: { type: 'string', description: 'For dispatch: short run objective (defaults to spec head)' },
-        agent: { type: 'string', description: `For dispatch: TUI agent (omp|grok|…); default ${DEFAULT_AGENT}` },
+        agent: {
+          type: 'string',
+          description:
+            `For dispatch: TUI agent (omp|grok|…); default ${DEFAULT_AGENT}. ` +
+            'Also accepted on retry-launch as an override or fallback when the bridge registry has no stored launch context (required for legacy retries when no context is stored).',
+        },
         worktree: {
           type: 'string',
-          description: 'For dispatch: new-top-level | new-child | current (default new-top-level)',
+          description:
+            'For dispatch: new-top-level | new-child | current (default new-top-level). ' +
+            'Also accepted on retry-launch as an override/fallback when the bridge registry has no stored launch context.',
         },
-        name: { type: 'string', description: 'For dispatch: short worktree slug (auto if omitted)' },
+        name: {
+          type: 'string',
+          description:
+            'For dispatch: short worktree slug (auto if omitted). ' +
+            'Also accepted on retry-launch as an override/fallback when the bridge registry has no stored launch context.',
+        },
         repo: {
           type: 'string',
           description:
             'For dispatch/project-add: repo selector path:… / id:… / name:… / owner/repo / https://github.com/owner/repo ' +
-            '(owner/repo forms auto-clone to ORCA_BRIDGE_PROJECTS_DIR, default ~/code; or ORCA_BRIDGE_DEFAULT_REPO on host)',
+            '(owner/repo forms auto-clone to ORCA_BRIDGE_PROJECTS_DIR, default ~/code; or ORCA_BRIDGE_DEFAULT_REPO on host). ' +
+            'Also accepted on retry-launch as an override/fallback when the bridge registry has no stored launch context.',
         },
-        setup: { type: 'string', description: 'For dispatch: run | skip | inherit' },
-        baseBranch: { type: 'string', description: 'For dispatch: git base ref' },
+        setup: {
+          type: 'string',
+          description:
+            'For dispatch: run | skip | inherit. ' +
+            'Also accepted on retry-launch as an override/fallback when the bridge registry has no stored launch context.',
+        },
+        baseBranch: {
+          type: 'string',
+          description:
+            'For dispatch: git base ref. ' +
+            'Also accepted on retry-launch as an override/fallback when the bridge registry has no stored launch context.',
+        },
         // shared ids
         runId: {
           type: 'string',
-          description: 'Run id: omit on first dispatch of a wave; pass same runId for more workers / await / check',
+          description: 'Run id: omit on first dispatch of a wave; pass same runId for more workers / await / check / retry-launch',
         },
         dispatchId: { type: 'string', description: 'For release: dispatch id from dispatch or worker_done' },
         terminalHandle: {
@@ -2939,7 +3028,9 @@ const TOOLS = [
         taskId: { type: 'string', description: 'Optional task id for dispatch-show lookup on release or retry-launch' },
         operationId: {
           type: 'string',
-          description: 'For retry-launch: operationId returned by an unknown-outcome worktree create launch',
+          description:
+            'For retry-launch: operationId returned by an unknown-outcome worktree create launch. ' +
+            'Replays the original worktree create argv when stored in the bridge registry; pass agent (and repo/name/setup/worktree/baseBranch as needed) if the registry has no stored context.',
         },
         // await / check
         waitMs: {
@@ -3225,6 +3316,12 @@ async function callToolUnlocked(op, a) {
       operation_id: a.operationId,
       run_id: a.runId,
       task_id: a.taskId,
+      agent: a.agent,
+      repo: a.repo,
+      name: a.name,
+      setup: a.setup,
+      worktree: a.worktree,
+      base_branch: a.baseBranch,
     });
   }
 
