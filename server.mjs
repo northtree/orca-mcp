@@ -7,7 +7,8 @@
 //
 // Design decisions (see docs/design.md):
 //  - Zero npm deps: `node server.mjs`.
-//  - Spawns ONLY the orca binary (execFile, no shell).
+//  - Spawns ONLY the orca binary (execFile, no shell), plus narrow argv-only
+//    `git` execFile calls in lib/project-repos.mjs for GitHub project clone/pull.
 //  - Parses orca --json envelope from stdout lines (banner may precede it;
 //    envelope beats exit code; unreadable envelope + exit 0 trusts exit code).
 //  - Auth: Bearer token OR path prefix /t/<token>/…
@@ -19,7 +20,8 @@
 // Env:
 //   ORCA_BRIDGE_TOKEN  — required; refuse to start if missing/short
 //   ORCA_CLI_COMMAND   — override orca binary (see Orca docs / docs/design.md#orca-binary-resolution)
-//   ORCA_BRIDGE_DEFAULT_REPO — default --repo for dispatch (path:/… or name:…)
+//   ORCA_BRIDGE_DEFAULT_REPO — default --repo for dispatch (path:/…, name:…, or owner/repo)
+//   ORCA_BRIDGE_PROJECTS_DIR — base dir for auto-cloned projects (absolute path; default ~/code)
 //   ORCA_BRIDGE_SENDER_TERMINAL / ORCA_BRIDGE_FROM — pin headless orchestration sender
 //   ORCA_BRIDGE_SENDER_TITLE — title for auto-created coordinator tab (default orca-bridge-coordinator)
 //   ORCA_BRIDGE_SENDER_SHARED=1 — force all clients onto the env pin (single-tenant; multi-coord OFF)
@@ -152,7 +154,19 @@ import {
   getArgFlag,
 } from './lib/worker-orch-relay.mjs';
 import { looksLikeAgentTui } from './lib/agent-tui.mjs';
-import { summarizeMessages, nextStepForAwait, REJECTED_WORKER_DONE } from './lib/await-summary.mjs';
+import {
+  summarizeMessages,
+  nextStepForAwait,
+  REJECTED_WORKER_DONE,
+  extractLaunchUnknown,
+  classifyWorkerStarted,
+} from './lib/await-summary.mjs';
+import {
+  parseOwnerRepo,
+  projectsDir,
+  ensureProjectRepo,
+  listProjectRepos,
+} from './lib/project-repos.mjs';
 import {
   planAwaitBindAndAck,
   decideStaleAckAction,
@@ -828,6 +842,31 @@ async function runOrca(args, { timeoutMs = DEFAULT_TIMEOUT_MS, cwd, signal = cur
       timeout: Math.min(timeoutMs, MAX_TIMEOUT_MS),
       maxBuffer: MAX_BUFFER,
       cwd: cwd || process.env.HOME,
+      signal,
+    });
+    return { code: 0, stdout: stdout || '', stderr: stderr || '' };
+  } catch (error) {
+    if (typeof error?.code === 'string') {
+      return { code: null, stdout: error.stdout || '', stderr: error.stderr || '', spawnError: error.code };
+    }
+    return {
+      code: typeof error?.code === 'number' ? error.code : null,
+      stdout: error?.stdout || '',
+      stderr: error?.stderr || '',
+      timedOut: error?.killed === true || undefined,
+    };
+  }
+}
+
+// Narrow argv-only git spawn for project repo provisioning (clone/pull/status/
+// config/rev-parse). No shell, no user-supplied raw URLs/paths — callers only
+// pass values constructed and validated by lib/project-repos.mjs.
+async function runGit(argv, { timeoutMs = DEFAULT_TIMEOUT_MS, signal = currentRequestSignal() } = {}) {
+  try {
+    const { stdout, stderr } = await execFile('git', argv, {
+      timeout: Math.min(timeoutMs, MAX_TIMEOUT_MS),
+      maxBuffer: MAX_BUFFER,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
       signal,
     });
     return { code: 0, stdout: stdout || '', stderr: stderr || '' };
@@ -1553,6 +1592,50 @@ async function markWorkerCapPurge(dispatchId) {
  *   → orchestration dispatch --inject → terminal send --enter → liveness probe
  *   → optional send --text … --enter + empty --enter recovery (TUI draft buffer)
  */
+const OPERATION_ID_RE = /^[A-Za-z0-9:_-]{1,128}$/;
+
+function buildWorktreeLaunchUnknownFailure({ wtRes, runId, taskId, steps, baseError }) {
+  const launchUnknown = extractLaunchUnknown(wtRes);
+  if (!launchUnknown) return null;
+  const opId = launchUnknown.operationId || null;
+  const retrySafe = launchUnknown.retrySafe;
+  const retry = opId
+    ? {
+        action: 'retry-launch',
+        operationId: opId,
+        via: `orca{action:"retry-launch",operationId:"${opId}"}`,
+      }
+    : null;
+  const launch = {
+    outcome: 'unknown',
+    operationId: opId,
+    retrySafe,
+    retry,
+  };
+  dispatchRegistry.recordLaunchUnknown({
+    runId,
+    taskId,
+    clientKey: currentClientKey(),
+    launch,
+  });
+  return {
+    ok: false,
+    stage: 'worktree-create',
+    run_id: runId,
+    task_id: taskId,
+    error: launchUnknown.code || baseError,
+    launch,
+    steps,
+    next: {
+      action: 'retry_launch',
+      detail: opId
+        ? `Worktree launch outcome is unknown — the worker may or may not have started. Retry the same launch with orca{action:"retry-launch",operationId:"${opId}"}; do not start a duplicate dispatch until the retry result is known.`
+        : 'Worktree launch outcome is unknown — the worker may or may not have started. Inspect the host / Orca worktree list before starting a duplicate dispatch.',
+      operationId: opId,
+    },
+  };
+}
+
 async function dispatchWorker(args = {}) {
 
   try {
@@ -1572,7 +1655,9 @@ async function dispatchWorker(args = {}) {
     throw new Error(`worktree must be one of ${[...allowedWt].join('|')}`);
   }
   const name = String(args.name || '').trim() || (worktree === 'current' ? undefined : autoName('ha'));
-  const repo = String(args.repo || DEFAULT_REPO || '').trim();
+  const originalRepo = String(args.repo || DEFAULT_REPO || '').trim();
+  let repo = originalRepo;
+  let projectInfo = null;
   const setup = String(args.setup || 'run').trim();
   const objective = String(args.objective || '').trim() || rawSpec.slice(0, 200);
   const baseBranch = args.base_branch != null ? String(args.base_branch).trim() : '';
@@ -1580,6 +1665,48 @@ async function dispatchWorker(args = {}) {
   let runId = runIdProvided ? String(args.run_id).trim() : '';
 
   const steps = [];
+
+  // 0) Auto-clone GitHub owner/repo selectors BEFORE run-create (fail fast; don't burn a run/task).
+  const parsedOwnerRepo = parseOwnerRepo(originalRepo);
+  if (parsedOwnerRepo) {
+    const dir = projectsDir();
+    const projRes = await ensureProjectRepo({
+      projectsDir: dir,
+      owner: parsedOwnerRepo.owner,
+      repo: parsedOwnerRepo.repo,
+      runGit,
+    });
+    steps.push({ step: 'project-clone', ...projRes });
+    if (!projRes.ok) {
+      return {
+        ok: false,
+        stage: 'project-clone',
+        error: projRes.code || 'project_clone_failed',
+        detail: projRes.detail || 'Failed to provision project repository.',
+        repo: originalRepo,
+        steps,
+        next: {
+          action: 'project_add_or_clone_on_mac',
+          detail:
+            projRes.code === 'project_remote_mismatch'
+              ? `Existing checkout at ${projRes.path} points to a different remote (${projRes.actualRemote || 'unknown'}). Inspect it on the host or pass an explicit path: selector.`
+              : `Auto-clone failed for ${parsedOwnerRepo.owner}/${parsedOwnerRepo.repo}. Private repos fail over unauthenticated HTTPS — clone on the Mac first (into ${dir}/${parsedOwnerRepo.repo}) or run orca{action:"project-add",repo:"${parsedOwnerRepo.owner}/${parsedOwnerRepo.repo}"} after the Mac has git credentials, then retry dispatch.`,
+        },
+      };
+    }
+    repo = `path:${projRes.path}`;
+    projectInfo = {
+      owner: projRes.owner,
+      repo: projRes.repo,
+      path: projRes.path,
+      remote: projRes.remote,
+      branch: projRes.branch,
+      commit: projRes.commit,
+      cloned: projRes.cloned === true,
+      pulled: projRes.pulled === true,
+      ...(projRes.pullError ? { pullError: projRes.pullError } : {}),
+    };
+  }
 
   // 1) Run
   if (!runId) {
@@ -1724,6 +1851,14 @@ async function dispatchWorker(args = {}) {
       const wtRes = await runJson(wtArgv, { timeoutMs: WORKER_START_TIMEOUT_MS });
       steps.push({ step: 'worktree-create-isolated', ...wtRes });
       if (!envOk(wtRes)) {
+        const launchFailure = buildWorktreeLaunchUnknownFailure({
+          wtRes,
+          runId,
+          taskId,
+          steps,
+          baseError: 'worktree create (no --agent; worker-uid path) failed',
+        });
+        if (launchFailure) return launchFailure;
         return {
           ok: false,
           stage: 'worktree-create',
@@ -1872,6 +2007,14 @@ async function dispatchWorker(args = {}) {
     const wtRes = await runJson(wtArgv, { timeoutMs: WORKER_START_TIMEOUT_MS });
     steps.push({ step: 'worktree-create', ...wtRes });
     if (!envOk(wtRes)) {
+      const launchFailure = buildWorktreeLaunchUnknownFailure({
+        wtRes,
+        runId,
+        taskId,
+        steps,
+        baseError: 'worktree create --agent failed',
+      });
+      if (launchFailure) return launchFailure;
       return {
         ok: false,
         stage: 'worktree-create',
@@ -2085,7 +2228,8 @@ async function dispatchWorker(args = {}) {
     agent,
     worktree_mode: worktree,
     name: name || null,
-    repo: repo || null,
+    repo: originalRepo || null,
+    ...(projectInfo ? { repo_resolved: repo, project: projectInfo } : {}),
     terminal_handle: handle,
     worktree: worktreePath,
     worktree_id: worktreeId,
@@ -2362,16 +2506,55 @@ async function awaitDispatch(args = {}) {
     deliveryId,
     livenessInfo: empty ? livenessInfo : null,
   });
+  let workerStartClass = null;
+  let launchUnknownInfo = null;
+  if (empty) {
+    const recordedLaunchUnknown = dispatchRegistry.findLaunchUnknownForRun(runId, ck);
+    workerStartClass = classifyWorkerStarted({
+      hasDispatchEntry: Boolean(primaryEntry),
+      entryStatus: primaryEntry?.status || null,
+      terminalProbe,
+      launchUnknown: recordedLaunchUnknown?.launch || null,
+    });
+    if (workerStartClass.worker_started === false) {
+      const lu = workerStartClass.launch || {};
+      const opId = lu.operationId || null;
+      launchUnknownInfo = {
+        operationId: opId,
+        retrySafe: lu.retrySafe ?? null,
+        retry:
+          lu.retry ||
+          (opId
+            ? {
+                action: 'retry-launch',
+                operationId: opId,
+                via: `orca{action:"retry-launch",operationId:"${opId}"}`,
+              }
+            : null),
+      };
+      next = {
+        action: 'retry_launch',
+        detail: opId
+          ? `Worker launch outcome is unknown (worker_started=false) — the worker may never have started. Retry with orca{action:"retry-launch",operationId:"${opId}",runId:"${runId}"}; do not start a duplicate dispatch until the retry result is known.`
+          : 'Worker launch outcome is unknown (worker_started=false) — inspect the host before starting a duplicate dispatch.',
+        operationId: opId,
+        run_id: runId,
+        note: 'next.action is a hint; prefer summary.status if they disagree.',
+      };
+    }
+  }
   if (summary.status === 'foreign_only' || (filtered && summary.status === 'empty')) {
-    next = {
-      action: 'await',
-      detail:
-        'Mailbox had only foreign deliveries (other coordinator). Re-call await; do NOT release foreign dispatch_id. ' +
-        'Prefer summary.status; foreign_messages is informational.',
-      deliveryId: deliveryId || null,
-      note: 'Foreign worker_done never yields next.action=release.',
-      liveness: livenessInfo.liveness,
-    };
+    if (!launchUnknownInfo) {
+      next = {
+        action: 'await',
+        detail:
+          'Mailbox had only foreign deliveries (other coordinator). Re-call await; do NOT release foreign dispatch_id. ' +
+          'Prefer summary.status; foreign_messages is informational.',
+        deliveryId: deliveryId || null,
+        note: 'Foreign worker_done never yields next.action=release.',
+        liveness: livenessInfo.liveness,
+      };
+    }
   }
   if (next.action === 'release' && next.dispatchId && owned.size > 0 && !owned.has(String(next.dispatchId))) {
     next = {
@@ -2468,6 +2651,9 @@ async function awaitDispatch(args = {}) {
     msSinceActivity: livenessInfo.msSinceActivity,
     emptyWindowsConsecutive: livenessInfo.emptyWindowsConsecutive,
     livenessReason: livenessInfo.reason,
+    ...(workerStartClass ? { worker_started: workerStartClass.worker_started } : {}),
+    ...(workerStartClass?.reason ? { worker_started_reason: workerStartClass.reason } : {}),
+    ...(launchUnknownInfo ? { launch_unknown: launchUnknownInfo } : {}),
     terminalProbe: terminalProbe || undefined,
     messages,
     foreign_messages: foreignMessages.length ? foreignMessages : undefined,
@@ -2479,6 +2665,152 @@ async function awaitDispatch(args = {}) {
   };
 }
 
+
+async function retryLaunch(args = {}) {
+  const operationId = String(args.operation_id || args.operationId || '').trim();
+  if (!OPERATION_ID_RE.test(operationId)) {
+    return {
+      ok: false,
+      error: 'invalid_operation_id',
+      detail: 'operationId is required and must match ^[A-Za-z0-9:_-]{1,128}$.',
+    };
+  }
+  try {
+    await ensureRuntimeReady();
+  } catch (e) {
+    return runtimeGuardRejection(e);
+  }
+  const runId = args.run_id != null && String(args.run_id).trim() !== '' ? String(args.run_id).trim() : null;
+  const taskId = args.task_id != null && String(args.task_id).trim() !== '' ? String(args.task_id).trim() : null;
+
+  const res = await runJson(
+    ['worktree', 'create', '--retry-launch', operationId, '--json'],
+    { timeoutMs: WORKER_START_TIMEOUT_MS },
+  );
+  if (!envOk(res)) {
+    const dead = maybeDeadRuntime(res, { stage: 'retry-launch', runId });
+    if (dead) return dead;
+  }
+
+  const stillUnknown = extractLaunchUnknown(res);
+  const envResult = res.envelope?.result && typeof res.envelope.result === 'object' ? res.envelope.result : null;
+  const envelopeOutcome = pick(envResult, 'launchOutcome', 'launch_outcome', 'outcome');
+  const outcome = envelopeOutcome
+    ? String(envelopeOutcome)
+    : stillUnknown
+      ? 'unknown'
+      : envOk(res)
+        ? 'retried'
+        : 'failed';
+  const retrySafe = stillUnknown
+    ? stillUnknown.retrySafe
+    : typeof envResult?.retrySafe === 'boolean'
+      ? envResult.retrySafe
+      : false;
+
+  let next;
+  if (envOk(res) && !stillUnknown) {
+    dispatchRegistry.clearLaunchUnknown({ runId, operationId, clientKey: currentClientKey() });
+    next = {
+      action: runId ? 'await' : 'await_original_run',
+      detail: runId
+        ? `Launch retry succeeded. Re-await the original runId (${runId}) with orca{action:"await",runId:"${runId}",waitMs:45000}.`
+        : 'Launch retry succeeded. Re-await the original runId from the dispatch response.',
+      ...(runId ? { run_id: runId } : {}),
+    };
+  } else if (stillUnknown) {
+    next = {
+      action: 'report_to_owner',
+      detail:
+        'Worktree launch outcome is still unknown after retry-launch. Do NOT loop retries or start a duplicate dispatch — report operationId and host diagnostics to the owner.',
+      operationId,
+    };
+  } else {
+    next = {
+      action: 'diagnose_or_redispatch',
+      detail:
+        'retry-launch failed (Orca CLI returned an error envelope). Inspect the error before deciding whether to redispatch or escalate to the owner.',
+      operationId,
+    };
+  }
+
+  return {
+    ...res,
+    ...(runId ? { run_id: runId } : {}),
+    ...(taskId ? { task_id: taskId } : {}),
+    launch: {
+      outcome,
+      operationId,
+      retrySafe,
+    },
+    next,
+  };
+}
+
+async function projectAdd(args = {}) {
+  const rawRepo = String(args.repo || '').trim();
+  const parsed = parseOwnerRepo(rawRepo);
+  if (!parsed) {
+    return {
+      ok: false,
+      error: 'invalid_repo',
+      detail:
+        'repo is required and must be owner/repo, name:owner/repo, or https://github.com/owner/repo.',
+    };
+  }
+  const dir = projectsDir();
+  const res = await ensureProjectRepo({
+    projectsDir: dir,
+    owner: parsed.owner,
+    repo: parsed.repo,
+    runGit,
+  });
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: res.code || 'project_clone_failed',
+      detail: res.detail || 'Failed to add project repository.',
+      ...(res.path ? { path: res.path } : {}),
+      ...(res.actualRemote ? { actualRemote: res.actualRemote } : {}),
+      next: {
+        action: 'project_add_or_clone_on_mac',
+        detail:
+          res.code === 'project_remote_mismatch'
+            ? `Existing checkout at ${res.path} has a different origin remote. Inspect it on the host before retrying.`
+            : `Private repos fail over unauthenticated HTTPS — clone on the Mac first (into ${dir}/${parsed.repo}), or configure host git credentials and re-run project-add.`,
+      },
+    };
+  }
+  return {
+    ok: true,
+    project: {
+      owner: res.owner,
+      repo: res.repo,
+      path: res.path,
+      remote: res.remote,
+      branch: res.branch,
+      commit: res.commit,
+      cloned: res.cloned === true,
+      pulled: res.pulled === true,
+      ...(res.pullError ? { pullError: res.pullError } : {}),
+    },
+    next: {
+      action: 'dispatch',
+      detail: `Dispatch with repo "path:${res.path}" or "${res.owner}/${res.repo}" — the bridge now resolves it to this local checkout.`,
+    },
+  };
+}
+
+async function listProjects() {
+  const dir = projectsDir();
+  const res = await listProjectRepos({ projectsDir: dir, runGit });
+  return {
+    ok: res.ok === true,
+    projects_dir: dir,
+    projects: res.projects,
+    ...(res.error ? { error: res.error } : {}),
+  };
+}
 
 async function releaseWorker(args = {}) {
   try {
@@ -2539,13 +2871,16 @@ async function releaseWorker(args = {}) {
 // single tool `orca` via `action`. Multi-name tools/list is useless for HA.
 //
 // action:
-//   health   — bridge version + orca status + version gate
-//   dispatch — supervised worker start (worker_done path; auto worker_done contract)
-//   await    — one check window (poll until worker_done); empty/timeout = re-call
-//   release  — worker-release OR terminal close (inject path; dispatch_not_found is OK)
-//   guide    — coordinator discipline (waves, brief, devices) — replaces long system prompts
-//   check    — raw orchestration check
-//   cli      — raw orca argv (handoff worktree create --agent --prompt REJECTED)
+//   health        — bridge version + orca status + version gate
+//   dispatch      — supervised worker start (worker_done path; auto worker_done contract; auto-clones owner/repo)
+//   await         — one check window (poll until worker_done); empty/timeout = re-call
+//   release       — worker-release OR terminal close (inject path; dispatch_not_found is OK)
+//   project-add   — clone (or ff-only pull) a GitHub owner/repo into ORCA_BRIDGE_PROJECTS_DIR
+//   list-projects — list local git project checkouts under ORCA_BRIDGE_PROJECTS_DIR
+//   retry-launch  — recover an unknown-outcome worktree launch via --retry-launch <operationId>
+//   guide         — coordinator discipline (waves, brief, devices) — replaces long system prompts
+//   check         — raw orchestration check
+//   cli           — raw orca argv (handoff worktree create --agent --prompt REJECTED)
 const TOOLS = [
   {
     name: 'orca',
@@ -2584,7 +2919,9 @@ const TOOLS = [
         name: { type: 'string', description: 'For dispatch: short worktree slug (auto if omitted)' },
         repo: {
           type: 'string',
-          description: 'For dispatch: repo selector path:… / name:… (or ORCA_BRIDGE_DEFAULT_REPO on host)',
+          description:
+            'For dispatch/project-add: repo selector path:… / id:… / name:… / owner/repo / https://github.com/owner/repo ' +
+            '(owner/repo forms auto-clone to ORCA_BRIDGE_PROJECTS_DIR, default ~/code; or ORCA_BRIDGE_DEFAULT_REPO on host)',
         },
         setup: { type: 'string', description: 'For dispatch: run | skip | inherit' },
         baseBranch: { type: 'string', description: 'For dispatch: git base ref' },
@@ -2599,7 +2936,11 @@ const TOOLS = [
           description:
             'For release (inject path): terminal_handle from dispatch. Preferred cleanup = terminal close --terminal <handle> --json (no --tab).',
         },
-        taskId: { type: 'string', description: 'Optional task id for dispatch-show lookup on release' },
+        taskId: { type: 'string', description: 'Optional task id for dispatch-show lookup on release or retry-launch' },
+        operationId: {
+          type: 'string',
+          description: 'For retry-launch: operationId returned by an unknown-outcome worktree create launch',
+        },
         // await / check
         waitMs: {
           type: 'number',
@@ -2638,6 +2979,15 @@ const TOOL_ALIASES = {
   coordinator: 'guide',
   check: 'check',
   orca_check: 'check',
+  'project-add': 'project-add',
+  project_add: 'project-add',
+  projectAdd: 'project-add',
+  'list-projects': 'list-projects',
+  list_projects: 'list-projects',
+  listProjects: 'list-projects',
+  'retry-launch': 'retry-launch',
+  retry_launch: 'retry-launch',
+  retryLaunch: 'retry-launch',
 };
 
 function pickArgs(args = {}) {
@@ -2647,6 +2997,8 @@ function pickArgs(args = {}) {
   if (a.dispatch_id != null && a.dispatchId == null) a.dispatchId = a.dispatch_id;
   if (a.timeout_ms != null && a.timeoutMs == null) a.timeoutMs = a.timeout_ms;
   if (a.base_branch != null && a.baseBranch == null) a.baseBranch = a.base_branch;
+  if (a.operation_id != null && a.operationId == null) a.operationId = a.operation_id;
+  if (a.task_id != null && a.taskId == null) a.taskId = a.task_id;
   return a;
 }
 
@@ -2695,7 +3047,18 @@ async function healthPayload({ verbose = false } = {}) {
       workerUid: workerIsolationHealth(WORKER_ISOLATION),
     },
     hindsightTarget: HINDSIGHT_URL.href,
-    actions: ['health', 'dispatch', 'await', 'release', 'guide', 'check', 'cli'],
+    actions: [
+      'health',
+      'dispatch',
+      'await',
+      'release',
+      'project-add',
+      'list-projects',
+      'retry-launch',
+      'guide',
+      'check',
+      'cli',
+    ],
     toolsets: TOOLSET_GATE.snapshot(),
     actionAnnotations: ACTION_ANNOTATIONS,
     audit: {
@@ -2771,13 +3134,18 @@ async function callTool(name, args = {}) {
     else if (action === 'release' || action === 'release_worker') op = 'release';
     else if (action === 'guide' || action === 'coordinator') op = 'guide';
     else if (action === 'check' || action === 'orca_check') op = 'check';
+    else if (action === 'project-add' || action === 'project_add' || action === 'projectadd') op = 'project-add';
+    else if (action === 'list-projects' || action === 'list_projects' || action === 'listprojects') op = 'list-projects';
+    else if (action === 'retry-launch' || action === 'retry_launch' || action === 'retrylaunch') op = 'retry-launch';
     else if (action === 'cli' || action === '') {
       // default: raw CLI if args present, else health (so empty call still useful)
       if (Array.isArray(a.args) && a.args.length) op = 'cli';
       else if (!action) op = 'health';
       else op = 'cli';
     } else {
-      throw new Error(`unknown action "${a.action}". Use health|dispatch|await|release|guide|check|cli`);
+      throw new Error(
+        `unknown action "${a.action}". Use health|dispatch|await|release|project-add|list-projects|retry-launch|guide|check|cli`,
+      );
     }
   }
   // Capability toolset gate (after action resolve, before orch lock).
@@ -2793,6 +3161,7 @@ async function callTool(name, args = {}) {
   // Serialize orch mutations per client so parallel dispatch/await of the same
   // coordinator cannot rebind its own sender mid-flight (mechanism A′).
   const needsOrchLock = op === 'dispatch' || op === 'await' || op === 'release' || op === 'check'
+    || op === 'retry-launch' || op === 'project-add'
     || (op === 'cli' && Array.isArray(a.args) && a.args[0] === 'orchestration');
   if (needsOrchLock) {
     return withAbortableLock(
@@ -2840,6 +3209,22 @@ async function callToolUnlocked(op, a) {
       dispatch_id: a.dispatchId,
       terminal_handle: a.terminalHandle || a.terminal_handle || a.handle,
       task_id: a.taskId || a.task_id,
+    });
+  }
+
+  if (op === 'project-add') {
+    return projectAdd({ repo: a.repo });
+  }
+
+  if (op === 'list-projects') {
+    return listProjects();
+  }
+
+  if (op === 'retry-launch') {
+    return retryLaunch({
+      operation_id: a.operationId,
+      run_id: a.runId,
+      task_id: a.taskId,
     });
   }
 

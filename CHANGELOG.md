@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.3.7 — 2026-12-07
+
+### Added
+
+- **Auto-clone new GitHub repos on dispatch (`lib/project-repos.mjs`).**
+  `dispatch` now detects `owner/repo`, `name:owner/repo`, and
+  `https://github.com/owner/repo` selectors (including via
+  `ORCA_BRIDGE_DEFAULT_REPO`) before `run-create` and provisions a local
+  checkout under `ORCA_BRIDGE_PROJECTS_DIR` (default `~/code/<repo>`).
+  Existing checkouts verify `remote.origin.url` (refusing with
+  `project_remote_mismatch` without touching anything on mismatch; SSH
+  remotes count as matching the same GitHub repo) and run
+  `git pull --ff-only` when clean (pull errors report `pullError` without
+  failing dispatch). On success, dispatch passes `path:<localPath>` to Orca
+  and returns `repo_resolved` + `project` metadata. Clone URLs are always
+  constructed from validated segments over unauthenticated HTTPS (no shell,
+  no tokens); private repo failures return a clear host-clone / `project-add`
+  hint. `path:` and `id:` selectors are unchanged.
+
+- **`project-add` and `list-projects` MCP actions.**
+  `project-add` (`dispatch` tier, orch-locked) clones or fast-forward pulls a
+  GitHub `owner/repo` into `ORCA_BRIDGE_PROJECTS_DIR`. `list-projects`
+  (`status` tier, read-only) scans immediate git subdirectories under
+  `ORCA_BRIDGE_PROJECTS_DIR` and reports `{ repo, owner, path, remote, branch,
+  commit }` (tolerating per-repo git errors and missing directories).
+
+- **Launch-unknown detection, `retry-launch` action, and `await` `worker_started` distinction.**
+  `extractLaunchUnknown` and `classifyWorkerStarted` in `lib/await-summary.mjs`
+  detect unknown-outcome `worktree create` failures (e.g.
+  `agent_session_operation_unknown` / `--retry-launch <operationId>`) across
+  both legacy and isolated dispatch paths, return a structured `launch` block
+  and record the state per-client in `dispatchRegistry`. The new
+  `retry-launch` action (`dispatch` tier, orch-locked) exposes
+  `orca worktree create --retry-launch <operationId> --json` over MCP with
+  strict `operationId` validation. Empty `await` windows now report
+  `worker_started` (`true` / `false` / `null`) and attach `launch_unknown` +
+  `next.action="retry_launch"` when `worker_started === false`.
+
 ## 0.3.6 — 2026-08-15
 
 ### Added

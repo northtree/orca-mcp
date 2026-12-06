@@ -95,6 +95,10 @@ export ORCA_BRIDGE_TOOLSETS=status,dispatch   # drop raw admin cli
 # node server.mjs --port 8787 --read-only
 ```
 
-Always-on regardless of those knobs: forbidden unsupervised handoff via raw CLI, loopback HTTP bind (`127.0.0.1`), spawn of **only** the Orca binary via `execFile` (no shell), timing-safe master-token compare, and redacted append-only audit logging.
+Always-on regardless of those knobs: forbidden unsupervised handoff via raw CLI, loopback HTTP bind (`127.0.0.1`), spawn of only the Orca binary (plus the narrow `git` project-provisioning exception below) via `execFile` (no shell), timing-safe master-token compare, and redacted append-only audit logging.
+
+### Narrow `git` spawn exception (project provisioning)
+
+For `dispatch` auto-clone, `project-add`, and `list-projects`, the bridge spawns `git` directly via `execFile` with explicit argv arrays only (never a shell, and `GIT_TERMINAL_PROMPT=0` so it cannot hang on interactive prompts). Allowed operations are limited to `clone`, `pull --ff-only`, `status --porcelain`, `config --get remote.origin.url`, and `rev-parse`. Clone targets are never user-supplied raw URLs — `lib/project-repos.mjs` validates `owner` and `repo` segments (`^[A-Za-z0-9_.-]+$`, rejecting `.`/`..` and leading `-`), constructs `https://github.com/<owner>/<repo>.git`, rejects paths escaping `ORCA_BRIDGE_PROJECTS_DIR`, and verifies `remote.origin.url` before touching an existing checkout. No tokens or credentials are ever accepted, passed to `git`, or logged, and git stderr is redacted before returning errors.
 
 Details: [docs/threat-model.md](./docs/threat-model.md), [README](./README.md#security-warning), [docs/design.md](./docs/design.md).

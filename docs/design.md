@@ -21,7 +21,7 @@ other MCP clients) register it as a custom remote MCP.
 Design constraints that do not move:
 
 - **Zero deps** — `node server.mjs` is the whole runtime.
-- **Spawn only the Orca binary** via `execFile` (no shell).
+- **Spawn only the Orca binary** via `execFile` (no shell) — with one deliberate narrow exception for `git` project provisioning (see [Project provisioning](#project-provisioning)).
 - **Auth** is Bearer token, path prefix `/t/<token>/…`, or a valid MCP session.
 - **Bind 127.0.0.1 only** — TLS and exposure are the operator's problem
   (Funnel / reverse proxy), never raw port-forward of the bridge.
@@ -255,9 +255,27 @@ Hyperagent custom MCP historically exports **one** tool name from this server
 (`mcp-orca__orca`). The whole control plane is multiplexed into the single tool
 `orca` via the `action` field. Multi-name `tools/list` does not help HA clients.
 
-Primary actions: `health`, `dispatch`, `await`, `release`, `guide`, plus lower
+Primary actions: `health`, `dispatch`, `await`, `release`, `project-add`, `list-projects`, `retry-launch`, `guide`, plus lower
 level `check` / `cli`. Capability tiers and the opt-in CLI allowlist are
 documented in the README (capability toolsets / CLI allowlist).
+
+---
+
+## Project provisioning
+
+Orca worktree creation requires an existing local base repository. To let remote
+coordinators dispatch against brand-new GitHub repos without manual Mac setup,
+`lib/project-repos.mjs` + `runGit` in `server.mjs` introduce a deliberate,
+narrow exception to the "Orca binary only" spawn rule: `git` is spawned directly
+via `execFile` with fixed argv arrays (no shell, `GIT_TERMINAL_PROMPT=0`) for
+clone, fast-forward pull, status, config, and rev-parse only. `parseOwnerRepo`
+validates `owner` and `repo` segments strictly (`^[A-Za-z0-9_.-]+$`, no `.`/`..`,
+no leading `-`), constructs the clone URL as `https://github.com/<owner>/<repo>.git`
+(never accepting raw URLs or credentials), and confines checkouts under
+`ORCA_BRIDGE_PROJECTS_DIR` (default `~/code`) via `projectPath` escape checks.
+Auto-clone runs in `dispatchWorker` before `run-create` so missing or private
+repos fail fast without burning a run/task; `project-add` and `list-projects`
+expose the same helper directly.
 
 ---
 
@@ -323,6 +341,7 @@ code, the service account owns the state.
 | `lib/security-core.mjs` | Pure auth/CLI argv helpers (testable) |
 | `lib/cli-policy.mjs` | Opt-in `action=cli` allowlist |
 | `lib/toolsets.mjs` | Capability tiers status/dispatch/admin |
+| `lib/project-repos.mjs` | GitHub `owner/repo` validation, auto-clone/pull, and project listing |
 | `lib/state-ownership.mjs` | State-file ownership guards (root-safe writes, boot check) |
 | `COORDINATOR.md` | Operator discipline (also `action=guide`) |
 | `README.md` | Install, env, security model |
