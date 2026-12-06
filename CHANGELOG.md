@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.8 — 2026-12-07
+
+### Fixed
+
+- **`retry-launch` replays original `worktree create` argv including `--agent` (`lib/retry-launch.mjs`).**
+  Previously `retryLaunch()` invoked only `orca worktree create --retry-launch <operationId> --json`,
+  which Orca CLI rejected with `invalid_argument: --retry-launch requires --agent`.
+  Both legacy and isolated `worktree create` launch-unknown paths now record the original
+  `launchContext` (`agent`, `name`, `repo`, `worktree`, `setup`, `baseBranch`, `isolated`,
+  and exact `argv`) on the per-client `dispatchRegistry` launch-unknown entry.
+  `retry-launch` resolves context with explicit action inputs (`agent`, `repo`, `name`,
+  `setup`, `worktree`, `baseBranch`) overriding stored registry state (looked up by `runId`
+  / `taskId` / `operationId`), replays the original legacy argv (with `--agent`) or isolated
+  worktree argv (preserving NAS-255 no-`--agent`) plus `--retry-launch <operationId>`, and
+  fails fast with `missing_agent` before invoking Orca when neither stored context nor an
+  explicit `agent` override is available for a legacy/unknown launch.
+
 ## 0.3.7 — 2026-12-07
 
 ### Added

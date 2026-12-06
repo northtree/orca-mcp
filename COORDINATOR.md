@@ -47,7 +47,7 @@ next.action is a **hint**. Prefer summary.status when they disagree. On empty wi
 - **Auto-clone:** Passing repo as owner/repo, name:owner/repo, or https://github.com/owner/repo auto-clones https://github.com/<owner>/<repo>.git into ORCA_BRIDGE_PROJECTS_DIR (default ~/code/<repo>) before run-create, or runs git pull --ff-only if already present and clean, then passes path:<localPath> to Orca. Private repos fail over unauthenticated HTTPS — clone on the host first or run project-add once host credentials exist.
 - **`project-add`:** orca{action:"project-add",repo:"owner/repo"} — pre-clone (or ff-only pull if clean) a GitHub repo into ORCA_BRIDGE_PROJECTS_DIR.
 - **`list-projects`:** orca{action:"list-projects"} — read-only inventory of local git checkouts under ORCA_BRIDGE_PROJECTS_DIR (tier: status).
-- **`retry-launch`:** If dispatch fails at worktree-create with launch.outcome=unknown (or empty await reports worker_started=false + launch_unknown), do NOT start a duplicate dispatch. Recover once with orca{action:"retry-launch",operationId:"<id>",runId?}; if retry-launch succeeds, re-await the original runId; if unknown again, report to owner and do not loop.
+- **`retry-launch`:** If dispatch fails at worktree-create with launch.outcome=unknown (or empty await reports worker_started=false + launch_unknown), do NOT start a duplicate dispatch. Recover once with orca{action:"retry-launch",operationId:"<id>",runId?} (replays stored launch argv when present in the bridge registry; pass agent and optional repo/name/setup/worktree/baseBranch as fallback overrides when no context is stored); if retry-launch succeeds, re-await the original runId; if unknown again, report to owner and do not loop.
 
 ## Brief template (`spec`)
 
