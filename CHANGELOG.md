@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.3.9 — 2026-12-07
+
+### Fixed
+
+- **Dispatch `place-agent` now reads the terminal handle from `launch.outcome.handle` (`lib/terminal-handle.mjs`).**
+  Orca CLI `worktree create --agent` returns the launched agent terminal as
+  `result.launch.outcome: { kind: 'terminal', handle: 'term_…' }`, but the
+  bridge only checked `agentTerminalHandle` / `startupTerminal.handle` /
+  `handle`, so dispatch failed at stage `place-agent` with "no agent terminal
+  handle after create" even though Codex was already running in the new
+  worktree (observed live 2026-12-07: worktree `ha-mxck5b4c-2055`, Codex
+  v0.174.0, YOLO mode). New pure helper `pickTerminalHandle()` checks the
+  legacy shapes first (unchanged precedence) and then
+  `launch.outcome.handle` when `kind` is `'terminal'`; all five
+  handle-extraction sites in `server.mjs` (legacy worktree create, isolated
+  worktree/terminal create, `worktree=current`, sender-terminal create) use
+  it. Worktree id extraction now also checks `result.worktree.id` (the live
+  envelope nests the id under `worktree`).
+
+- **`project-add` and dispatch auto-clone now register the repo as an Orca project (`lib/project-repos.mjs`).**
+  Previously the bridge only cloned/pulled the checkout into
+  `ORCA_BRIDGE_PROJECTS_DIR`, but Orca's own project store had no entry for a
+  brand-new repo, so `orca worktree create --repo path:<localPath>` failed
+  with `agent_session_operation_unknown` / launch unknown (observed live
+  2026-12-07 for northtree/hanzi-app: `orca worktree list` showed no
+  hanzi-app entries while older projects worked; running `orca project
+  setup-existing-folder --project github:northtree/hanzi-app --host local
+  --path /Users/northtree/code/hanzi-app --kind git --json` manually fixed
+  it). After clone/pull, `project-add` and the dispatch auto-clone step now
+  run that same command (orca binary, fixed argv via `execFile`, no shell)
+  and return `projectRegistered` + `setupId` / `repoId`; already-registered
+  is not an error. Any other registration failure fails fast at the
+  project-clone stage with the manual command to run on the Mac, instead of
+  burning a run/task on a worktree create that cannot work.
+
 ## 0.3.8 — 2026-12-07
 
 ### Fixed

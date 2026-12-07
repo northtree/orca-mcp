@@ -275,7 +275,15 @@ no leading `-`), constructs the clone URL as `https://github.com/<owner>/<repo>.
 `ORCA_BRIDGE_PROJECTS_DIR` (default `~/code`) via `projectPath` escape checks.
 Auto-clone runs in `dispatchWorker` before `run-create` so missing or private
 repos fail fast without burning a run/task; `project-add` and `list-projects`
-expose the same helper directly.
+expose the same helper directly. After the checkout is provisioned, the bridge
+also registers it as an Orca project (`orca project setup-existing-folder
+--project github:<owner>/<repo> --host local --path <localPath> --kind git`,
+same orca binary, fixed argv, no shell) — Orca's own project store must have
+an entry for the repo, otherwise `worktree create --repo path:<localPath>`
+fails with `agent_session_operation_unknown` / launch unknown even though the
+checkout exists on disk (observed 2026-12-07 for northtree/hanzi-app).
+Already-registered is not an error; any other registration failure fails fast
+at the project-clone stage with the manual command to run on the Mac.
 
 ---
 

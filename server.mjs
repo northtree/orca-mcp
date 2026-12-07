@@ -9,6 +9,7 @@
 //  - Zero npm deps: `node server.mjs`.
 //  - Spawns ONLY the orca binary (execFile, no shell), plus narrow argv-only
 //    `git` execFile calls in lib/project-repos.mjs for GitHub project clone/pull.
+//    (`orca project setup-existing-folder` is still the orca binary.)
 //  - Parses orca --json envelope from stdout lines (banner may precede it;
 //    envelope beats exit code; unreadable envelope + exit 0 trusts exit code).
 //  - Auth: Bearer token OR path prefix /t/<token>/…
@@ -166,6 +167,8 @@ import {
   projectsDir,
   ensureProjectRepo,
   listProjectRepos,
+  registerOrcaProject,
+  buildOrcaProjectId,
 } from './lib/project-repos.mjs';
 import {
   planAwaitBindAndAck,
@@ -180,6 +183,7 @@ import {
   buildWorktreeCreateArgv,
   resolveRetryLaunchArgv,
 } from './lib/retry-launch.mjs';
+import { pickTerminalHandle } from './lib/terminal-handle.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -1317,11 +1321,7 @@ async function resolveSenderTerminal({ force = false } = {}) {
     );
   }
   const cr = created.envelope?.result || {};
-  const handle =
-    pick(cr, 'handle') ||
-    pick(cr.terminal, 'handle') ||
-    pick(cr, 'agentTerminalHandle') ||
-    '';
+  const handle = pickTerminalHandle(cr);
   if (!handle) {
     throw new Error('no_sender_terminal: terminal create returned no handle');
   }
@@ -1721,6 +1721,38 @@ async function dispatchWorker(args = {}) {
       pulled: projRes.pulled === true,
       ...(projRes.pullError ? { pullError: projRes.pullError } : {}),
     };
+    // 0b) Register the checkout as an Orca project. Without this step Orca's
+    // own project store has no entry for a brand-new repo and `worktree create
+    // --repo path:<localPath>` fails with agent_session_operation_unknown /
+    // launch unknown (observed 2026-12-07 for northtree/hanzi-app). Fail fast
+    // here instead of burning a run/task on a worktree create that cannot work.
+    const regRes = await registerOrcaProject({
+      owner: projRes.owner,
+      repo: projRes.repo,
+      path: projRes.path,
+      runOrca,
+    });
+    steps.push({ step: 'project-register', ...regRes });
+    if (!regRes.ok) {
+      return {
+        ok: false,
+        stage: 'project-clone',
+        error: regRes.code || 'project_register_failed',
+        detail: regRes.detail || 'Failed to register project with Orca.',
+        repo: originalRepo,
+        steps,
+        next: {
+          action: 'project_register_on_mac',
+          detail:
+            `Register the project on the Mac, then retry dispatch: ` +
+            `orca project setup-existing-folder --project ${buildOrcaProjectId(projRes.owner, projRes.repo)} --host local --path ${projRes.path} --kind git --json`,
+        },
+      };
+    }
+    projectInfo.projectRegistered = true;
+    projectInfo.setupId = regRes.setupId;
+    projectInfo.repoId = regRes.repoId;
+    if (regRes.alreadyRegistered) projectInfo.alreadyRegistered = true;
   }
 
   // 1) Run
@@ -1847,11 +1879,7 @@ async function dispatchWorker(args = {}) {
         };
       }
       const tr = termRes.envelope?.result || {};
-      handle =
-        pick(tr, 'handle') ||
-        pick(tr.terminal, 'handle') ||
-        pick(tr, 'agentTerminalHandle') ||
-        '';
+      handle = pickTerminalHandle(tr);
     } else {
       if (!repo) {
         return {
@@ -1896,7 +1924,7 @@ async function dispatchWorker(args = {}) {
       }
       const wr = wtRes.envelope?.result || {};
       worktreePath = pick(wr, 'path') || pick(wr.worktree, 'path') || null;
-      worktreeId = pick(wr, 'id') || null;
+      worktreeId = pick(wr, 'id') || pick(wr.worktree, 'id') || null;
       const wtSel = worktreePath
         ? (String(worktreePath).startsWith('path:') ? String(worktreePath) : `path:${worktreePath}`)
         : (worktreeId ? String(worktreeId) : null);
@@ -1960,11 +1988,7 @@ async function dispatchWorker(args = {}) {
         };
       }
       const tr = termRes.envelope?.result || {};
-      handle =
-        pick(tr, 'handle') ||
-        pick(tr.terminal, 'handle') ||
-        pick(tr, 'agentTerminalHandle') ||
-        '';
+      handle = pickTerminalHandle(tr);
     }
   } else if (worktree === 'current') {
     if (!repo) {
@@ -2003,11 +2027,7 @@ async function dispatchWorker(args = {}) {
       };
     }
     const tr = termRes.envelope?.result || {};
-    handle =
-      pick(tr, 'handle') ||
-      pick(tr.terminal, 'handle') ||
-      pick(tr, 'agentTerminalHandle') ||
-      '';
+    handle = pickTerminalHandle(tr);
   } else {
     if (!repo) {
       return {
@@ -2061,13 +2081,9 @@ async function dispatchWorker(args = {}) {
       };
     }
     const wr = wtRes.envelope?.result || {};
-    handle =
-      pick(wr, 'agentTerminalHandle') ||
-      pick(wr.startupTerminal, 'handle') ||
-      pick(wr, 'handle') ||
-      '';
+    handle = pickTerminalHandle(wr);
     worktreePath = pick(wr, 'path') || pick(wr.worktree, 'path') || null;
-    worktreeId = pick(wr, 'id') || null;
+    worktreeId = pick(wr, 'id') || pick(wr.worktree, 'id') || null;
   }
 
     if (!handle) {
@@ -2847,6 +2863,29 @@ async function projectAdd(args = {}) {
       },
     };
   }
+  // Register the checkout as an Orca project (see dispatch auto-clone step 0b):
+  // without this, `worktree create --repo path:<localPath>` fails with
+  // agent_session_operation_unknown / launch unknown for brand-new repos.
+  const regRes = await registerOrcaProject({
+    owner: res.owner,
+    repo: res.repo,
+    path: res.path,
+    runOrca,
+  });
+  if (!regRes.ok) {
+    return {
+      ok: false,
+      error: regRes.code || 'project_register_failed',
+      detail: regRes.detail || 'Failed to register project with Orca.',
+      path: res.path,
+      next: {
+        action: 'project_register_on_mac',
+        detail:
+          `Register the project on the Mac, then re-run project-add: ` +
+          `orca project setup-existing-folder --project ${buildOrcaProjectId(res.owner, res.repo)} --host local --path ${res.path} --kind git --json`,
+      },
+    };
+  }
   return {
     ok: true,
     project: {
@@ -2859,10 +2898,14 @@ async function projectAdd(args = {}) {
       cloned: res.cloned === true,
       pulled: res.pulled === true,
       ...(res.pullError ? { pullError: res.pullError } : {}),
+      projectRegistered: true,
+      setupId: regRes.setupId,
+      repoId: regRes.repoId,
+      ...(regRes.alreadyRegistered ? { alreadyRegistered: true } : {}),
     },
     next: {
       action: 'dispatch',
-      detail: `Dispatch with repo "path:${res.path}" or "${res.owner}/${res.repo}" — the bridge now resolves it to this local checkout.`,
+      detail: `Dispatch with repo "path:${res.path}" or "${res.owner}/${res.repo}" — the bridge now resolves it to this local checkout, registered with Orca as ${regRes.projectId}.`,
     },
   };
 }
@@ -2941,7 +2984,7 @@ async function releaseWorker(args = {}) {
 //   dispatch      — supervised worker start (worker_done path; auto worker_done contract; auto-clones owner/repo)
 //   await         — one check window (poll until worker_done); empty/timeout = re-call
 //   release       — worker-release OR terminal close (inject path; dispatch_not_found is OK)
-//   project-add   — clone (or ff-only pull) a GitHub owner/repo into ORCA_BRIDGE_PROJECTS_DIR
+//   project-add   — clone (or ff-only pull) a GitHub owner/repo into ORCA_BRIDGE_PROJECTS_DIR, then register it as an Orca project (setup-existing-folder)
 //   list-projects — list local git project checkouts under ORCA_BRIDGE_PROJECTS_DIR
 //   retry-launch  — recover an unknown-outcome worktree launch via --retry-launch <operationId>
 //   guide         — coordinator discipline (waves, brief, devices) — replaces long system prompts
