@@ -255,7 +255,7 @@ Hyperagent custom MCP historically exports **one** tool name from this server
 (`mcp-orca__orca`). The whole control plane is multiplexed into the single tool
 `orca` via the `action` field. Multi-name `tools/list` does not help HA clients.
 
-Primary actions: `health`, `dispatch`, `await`, `release`, `project-add`, `list-projects`, `retry-launch`, `guide`, plus lower
+Primary actions: `health`, `dispatch`, `await`, `release`, `project-add`, `list-projects`, `retry-launch`, `webhook-test`, `guide`, plus lower
 level `check` / `cli`. Capability tiers and the opt-in CLI allowlist are
 documented in the README (capability toolsets / CLI allowlist).
 
@@ -284,6 +284,37 @@ fails with `agent_session_operation_unknown` / launch unknown even though the
 checkout exists on disk (observed 2026-12-07 for northtree/hanzi-app).
 Already-registered is not an error; any other registration failure fails fast
 at the project-clone stage with the manual command to run on the Mac.
+
+---
+
+## Webhook delivery
+
+When `ORCA_BRIDGE_WEBHOOK_URL` is set at startup, `lib/webhook.mjs` pushes
+terminal worker events surfaced in `awaitDispatch` instead of requiring external
+coordinators to poll exclusively:
+
+- **Env configuration:** `ORCA_BRIDGE_WEBHOOK_URL` (must be valid `http:` or
+  `https:`; unset disables webhooks completely) and optional
+  `ORCA_BRIDGE_WEBHOOK_SECRET` (HMAC-SHA256 signing key).
+- **Events & payload:** fires for `worker_done` (or `worker_failed` when
+  `outcome === "failed"`), `question`, and `escalation` with JSON body
+  `{ event, run_id, task_id, dispatch_id, outcome, subject, body, worker_done_at }`.
+  Never fires for `rejected_worker_done` or `fake_worker_done`.
+- **Deduplication:** a bounded in-memory set keyed by `deliveryId` (falling back
+  to message id when `deliveryId` is absent) ensures re-awaiting the same
+  delivery never double-posts.
+- **Signing & headers:** every POST carries `Content-Type: application/json` and
+  `X-Orca-Timestamp` (Unix epoch seconds). When `ORCA_BRIDGE_WEBHOOK_SECRET` is
+  set, `X-Orca-Signature: sha256=<hex>` signs the raw UTF-8 JSON body.
+- **Non-blocking delivery:** `notifyFromAwait` is strictly fire-and-forget (not
+  awaited on the `await`/`release` path), with `AbortSignal.timeout(5000)` and
+  at most 1 retry on network/timeout/5xx/429/408 failures. Delivery errors log a
+  sanitized line to stderr only (never exposing the raw URL or secret) and never
+  fail a run or block release.
+- **Verification & diagnostics:** `action="webhook-test"` (`dispatch` tier)
+  POSTs a synthetic `webhook_test` event and returns a structured error when
+  unconfigured. `action="health"` (both compact and verbose) exposes `webhook`
+  with `{ configured: false }` or `{ configured: true, url: "<masked>", signed }`.
 
 ---
 
@@ -350,6 +381,7 @@ code, the service account owns the state.
 | `lib/cli-policy.mjs` | Opt-in `action=cli` allowlist |
 | `lib/toolsets.mjs` | Capability tiers status/dispatch/admin |
 | `lib/project-repos.mjs` | GitHub `owner/repo` validation, auto-clone/pull, and project listing |
+| `lib/webhook.mjs` | Outbound webhook delivery (config, HMAC-SHA256 signing, masked health, retry, dedupe) |
 | `lib/state-ownership.mjs` | State-file ownership guards (root-safe writes, boot check) |
 | `COORDINATOR.md` | Operator discipline (also `action=guide`) |
 | `README.md` | Install, env, security model |

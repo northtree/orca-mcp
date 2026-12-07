@@ -28,6 +28,8 @@
 //   ORCA_BRIDGE_SENDER_SHARED=1 — force all clients onto the env pin (single-tenant; multi-coord OFF)
 //   ORCA_BRIDGE_STORE_SIGNER_SOCKET — unix socket of the separate-uid store signer (NAS-249/253)
 //   ORCA_BRIDGE_STORE_SIGNER_KEY    — in-process HMAC key for tests/isolated HOME only (never production)
+//   ORCA_BRIDGE_WEBHOOK_URL         — optional HTTP(S) webhook URL for worker terminal events (unset = off)
+//   ORCA_BRIDGE_WEBHOOK_SECRET      — optional HMAC-SHA256 secret for X-Orca-Signature header
 //   HINDSIGHT_URL      — proxy target (default http://127.0.0.1:8888; HTTP mode)
 //   PORT               — listen port (default 8787; --port wins; HTTP mode only)
 //
@@ -184,6 +186,7 @@ import {
   resolveRetryLaunchArgv,
 } from './lib/retry-launch.mjs';
 import { pickTerminalHandle } from './lib/terminal-handle.mjs';
+import { createWebhookNotifier } from './lib/webhook.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -232,6 +235,8 @@ const SENDER_SHARED = process.env.ORCA_BRIDGE_SENDER_SHARED === '1';
 const TOOLSET_GATE = createToolsetGate({ env: process.env, argv: process.argv });
 // NAS-255: dedicated worker uid (opt-in). Off by default — same-uid legacy.
 const WORKER_ISOLATION = resolveWorkerIsolationConfig(process.env);
+// Optional outbound webhook for worker terminal events (unset = off).
+const WEBHOOK = createWebhookNotifier({ env: process.env });
 // CLI exact-form allowlist. Default ON (NAS-227).
 // ORCA_BRIDGE_CLI_HARDENING=0|false|off restores warn-only migration posture.
 // Admin unlock follows the effective toolset admin bit (toolset collapse).
@@ -2688,9 +2693,20 @@ async function awaitDispatch(args = {}) {
     }
   }
 
+  const effectiveRunId = pick(res, 'runId', 'run_id') || runId;
+  // Fire-and-forget outbound webhook on terminal worker deliveries (never blocks await/release).
+  if (described.ok !== false && !env.error) {
+    WEBHOOK.notifyFromAwait({
+      summary,
+      runId: effectiveRunId,
+      deliveryId: deliveryId || null,
+      messages,
+    });
+  }
+
   return {
     ok: described.ok !== false && !env.error,
-    run_id: pick(res, 'runId', 'run_id') || runId,
+    run_id: effectiveRunId,
     window_ms: waitMs,
     timedOut: effectiveTimedOut,
     deliveryId: deliveryId || null,
@@ -2987,6 +3003,7 @@ async function releaseWorker(args = {}) {
 //   project-add   — clone (or ff-only pull) a GitHub owner/repo into ORCA_BRIDGE_PROJECTS_DIR, then register it as an Orca project (setup-existing-folder)
 //   list-projects — list local git project checkouts under ORCA_BRIDGE_PROJECTS_DIR
 //   retry-launch  — recover an unknown-outcome worktree launch via --retry-launch <operationId>
+//   webhook-test  — POST a synthetic test event to ORCA_BRIDGE_WEBHOOK_URL (dispatch tier)
 //   guide         — coordinator discipline (waves, brief, devices) — replaces long system prompts
 //   check         — raw orchestration check
 //   cli           — raw orca argv (handoff worktree create --agent --prompt REJECTED)
@@ -3122,6 +3139,9 @@ const TOOL_ALIASES = {
   'retry-launch': 'retry-launch',
   retry_launch: 'retry-launch',
   retryLaunch: 'retry-launch',
+  'webhook-test': 'webhook-test',
+  webhook_test: 'webhook-test',
+  webhookTest: 'webhook-test',
 };
 
 function pickArgs(args = {}) {
@@ -3162,6 +3182,7 @@ async function healthPayload({ verbose = false } = {}) {
     orcaBinary: orcaBinary(),
     defaultAgent: DEFAULT_AGENT,
     defaultRepo: DEFAULT_REPO || null,
+    webhook: WEBHOOK.health(),
     senderTerminal: sender && sender.handle
       ? {
           ok: true,
@@ -3189,6 +3210,7 @@ async function healthPayload({ verbose = false } = {}) {
       'project-add',
       'list-projects',
       'retry-launch',
+      'webhook-test',
       'guide',
       'check',
       'cli',
@@ -3271,6 +3293,7 @@ async function callTool(name, args = {}) {
     else if (action === 'project-add' || action === 'project_add' || action === 'projectadd') op = 'project-add';
     else if (action === 'list-projects' || action === 'list_projects' || action === 'listprojects') op = 'list-projects';
     else if (action === 'retry-launch' || action === 'retry_launch' || action === 'retrylaunch') op = 'retry-launch';
+    else if (action === 'webhook-test' || action === 'webhook_test' || action === 'webhooktest') op = 'webhook-test';
     else if (action === 'cli' || action === '') {
       // default: raw CLI if args present, else health (so empty call still useful)
       if (Array.isArray(a.args) && a.args.length) op = 'cli';
@@ -3278,7 +3301,7 @@ async function callTool(name, args = {}) {
       else op = 'cli';
     } else {
       throw new Error(
-        `unknown action "${a.action}". Use health|dispatch|await|release|project-add|list-projects|retry-launch|guide|check|cli`,
+        `unknown action "${a.action}". Use health|dispatch|await|release|project-add|list-projects|retry-launch|webhook-test|guide|check|cli`,
       );
     }
   }
@@ -3366,6 +3389,10 @@ async function callToolUnlocked(op, a) {
       worktree: a.worktree,
       base_branch: a.baseBranch,
     });
+  }
+
+  if (op === 'webhook-test') {
+    return WEBHOOK.test({ version: VERSION });
   }
 
   if (op === 'check') {
