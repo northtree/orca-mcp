@@ -96,6 +96,7 @@ MCP clients cannot natively control Orca. Shelling out to the CLI works only whe
   - `release` — settle worker (safe against coordinator-sender close)
   - `project-add` / `list-projects` — clone (or ff-only pull) GitHub `owner/repo` checkouts into `~/code`, register them as Orca projects, and list local projects
   - `retry-launch` — recover an unknown-outcome worktree launch (`--retry-launch <operationId>`)
+  - `webhook-test` — send a synthetic test event to `ORCA_BRIDGE_WEBHOOK_URL` (`dispatch` tier)
   - `guide` — coordinator discipline (also in [`COORDINATOR.md`](./COORDINATOR.md))
   - `check` / `cli` — lower-level inbox + raw CLI (with handoff guards)
 - **Capability toolsets** (`status` / `dispatch` / `admin`) — opt-in restriction via env/flag; **default = all enabled**
@@ -234,6 +235,8 @@ Cascade → MCP servers → add a stdio server with the **Standard config** fiel
 | `ORCA_BRIDGE_SENDER_TERMINAL` / `ORCA_BRIDGE_FROM` | no | Pin orchestration sender handle |
 | `ORCA_BRIDGE_SENDER_TITLE` | no | Title for auto-created coordinator tabs |
 | `ORCA_BRIDGE_SENDER_SHARED` | no | `1` = single-tenant sender pin |
+| `ORCA_BRIDGE_WEBHOOK_URL` | no | Outbound HTTP(S) webhook URL for worker terminal events (unset = off) |
+| `ORCA_BRIDGE_WEBHOOK_SECRET` | no | HMAC-SHA256 signing secret for `X-Orca-Signature` webhook header |
 | `ORCA_BRIDGE_DEBUG` | no | `0` mutes access log (stderr in stdio mode) |
 | `HINDSIGHT_URL` | no | Not used on the stdio path today (HTTP proxy only) |
 
@@ -424,6 +427,33 @@ When `action="dispatch"` receives a GitHub `owner/repo` selector (`owner/repo`, 
   - `orca{ "action": "list-projects" }` (`status` tier, read-only) scans immediate subdirectories under `ORCA_BRIDGE_PROJECTS_DIR` and reports `{ repo, owner, path, remote, branch, commit }` for each git checkout.
 - **Launch-unknown & `retry-launch`:** if `worktree create` fails with an unknown launch outcome (e.g. `agent_session_operation_unknown` / `--retry-launch <operationId>`), `dispatch` returns a structured `launch` block and records it (along with the original `worktree create` launch context) for the run; empty `await` responses distinguish `worker_started: true` (running, keep awaiting) from `worker_started: false` + `launch_unknown` (never confirmed started) and `worker_started: null` (`unknown_to_bridge`). Recover once with `orca{ "action": "retry-launch", "operationId": "<id>", "runId": "<runId>" }` (`dispatch` tier) instead of starting a duplicate dispatch — `retry-launch` replays the stored launch argv (with `--agent` for legacy launches, or bare worktree argv without `--agent` for isolated launches) plus `--retry-launch <operationId>`. When the bridge registry does not have stored context (for example after a restart), pass `agent` (and optional `repo` / `name` / `setup` / `worktree` / `baseBranch`) as fallback overrides; legacy/unknown retries without a resolvable `agent` fail fast with `missing_agent` before invoking Orca. On success re-await the original `runId`, and if still unknown report to the owner without looping.
 
+### Worker completion webhooks
+
+Set `ORCA_BRIDGE_WEBHOOK_URL` to push worker terminal events to an external HTTP(S) endpoint instead of relying purely on polling. When unset, webhooks are disabled and existing behaviour is unchanged.
+
+- **Env vars:**
+  - `ORCA_BRIDGE_WEBHOOK_URL` — optional HTTP(S) target URL (unset = off).
+  - `ORCA_BRIDGE_WEBHOOK_SECRET` — optional HMAC-SHA256 secret; when set, each POST includes `X-Orca-Signature: sha256=<hex>` computed over the raw UTF-8 JSON body.
+- **Headers:** every POST sets `Content-Type: application/json`, `X-Orca-Timestamp` (Unix epoch seconds), and (when `ORCA_BRIDGE_WEBHOOK_SECRET` is set) `X-Orca-Signature`.
+- **Events & payload shape:** triggered from `await` on terminal deliveries — `worker_done` (or `worker_failed` when `outcome === "failed"`), `question`, and `escalation` — with JSON body:
+  ```json
+  {
+    "event": "worker_done",
+    "run_id": "run_…",
+    "task_id": "task_…",
+    "dispatch_id": "disp_…",
+    "outcome": "succeeded",
+    "subject": "…",
+    "body": "…",
+    "worker_done_at": "2026-12-07T12:00:00.000Z"
+  }
+  ```
+  Never fires for `rejected_worker_done` or `fake_worker_done`, and deduplicates by `deliveryId` so re-awaiting the same delivery never double-posts.
+- **Non-blocking & failure semantics:** delivery from `await` is strictly fire-and-forget (never awaited on the `await`/`release` path), uses a 5s per-attempt timeout (`AbortSignal.timeout(5000)`), and retries at most once on network/timeout/5xx/429/408 errors. A webhook failure never fails a run or blocks release — it writes a sanitized error line to stderr (never logging the full URL or signing secret).
+- **Testing & health:**
+  - `orca{ "action": "webhook-test" }` (`dispatch` tier) sends a synthetic `webhook_test` event so the host can verify connectivity and signing without running a worker. Returns a structured error (`webhook_not_configured` / `webhook_url_invalid`) when no valid webhook URL is configured.
+  - `orca{ "action": "health" }` reports `webhook: { configured: false }` when unset, or `webhook: { configured: true, url: "<scheme>//<host><prefix>***", signed: true|false }` when configured (masked URL only; never the full URL or secret).
+
 ---
 
 ## Environment
@@ -443,6 +473,8 @@ When `action="dispatch"` receives a GitHub `owner/repo` selector (`owner/repo`, 
 | `ORCA_BRIDGE_TOOLSETS` | Comma list of enabled tiers: `status`, `dispatch`, `admin` (default = **all three**) |
 | `ORCA_BRIDGE_CLI_HARDENING` | Default **on** (exact-form allowlist). `0`/`false`/`off` = warn-only migration |
 | `ORCA_BRIDGE_CLI_ADMIN` | `1` = union `admin` into enabled toolsets (compat with CLI allowlist admin; ignored under `--read-only`) |
+| `ORCA_BRIDGE_WEBHOOK_URL` | Optional HTTP(S) webhook URL for worker terminal events (unset = webhooks off) |
+| `ORCA_BRIDGE_WEBHOOK_SECRET` | Optional HMAC-SHA256 signing secret for `X-Orca-Signature` webhook header |
 | `ORCA_BRIDGE_DEBUG` | `0` mutes access log (stderr in `--stdio`, stdout in HTTP) |
 | `HINDSIGHT_URL` | HTTP only. Optional Hindsight proxy target (default `http://127.0.0.1:8888`) |
 | `PORT` / `--port` | HTTP only. Listen port (default `8787`) |
@@ -472,7 +504,7 @@ The multiplexed `orca` tool is still one MCP name (no renames — agents keep wo
 | Tier | Actions / surfaces |
 | --- | --- |
 | `status` | `health`, `guide`, `check`, `list-projects`; read-only `cli` prefixes (`status`, `worktree list/show`, `terminal list/read`, `orchestration check/worker-show/worker-read/dispatch-show`, `skills get`) |
-| `dispatch` | `dispatch`, `await`, `release`, `project-add`, `retry-launch`; `cli` → `orchestration reply`, `terminal close` |
+| `dispatch` | `dispatch`, `await`, `release`, `project-add`, `retry-launch`, `webhook-test`; `cli` → `orchestration reply`, `terminal close` |
 | `admin` | Remaining raw `cli` (admin prefixes: `terminal send`, `worktree create/rm`, …) and any unlisted argv |
 
 Mapping lives in one module: [`lib/toolsets.mjs`](./lib/toolsets.mjs) (`ACTION_TIERS` + `CLI_PREFIX_TIERS`).
@@ -716,6 +748,7 @@ lib/security-core.mjs          # pure security helpers
 lib/audit.mjs                  # annotations + audit resources
 lib/state-ownership.mjs        # state-file ownership guards (root-safe writes, boot check)
 lib/orch-isolation.mjs         # multi-coordinator isolation helpers + unit tests
+lib/webhook.mjs                # outbound worker-completion webhooks (HMAC signing, retry, dedupe)
 lib/stdio-transport.test.mjs   # stdio + HTTP smoke (node --test)
 scripts/docs.mjs               # npm run docs:build / docs:check
 docs/design.md                 # why the bridge is shaped this way (sender pin, inject, OAuth)

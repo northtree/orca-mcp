@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.3.10 — 2026-12-07
+
+### Added
+
+- **Outbound webhook delivery for worker completion events (`lib/webhook.mjs`).**
+  Optional push notifications so external coordinators do not have to rely
+  solely on polling `await`. Configured at startup via:
+  - `ORCA_BRIDGE_WEBHOOK_URL` — optional HTTP(S) target URL; unset disables
+    webhooks completely with existing behaviour unchanged.
+  - `ORCA_BRIDGE_WEBHOOK_SECRET` — optional HMAC-SHA256 signing secret; when
+    set, each POST carries `X-Orca-Signature: sha256=<hex>` computed over the
+    raw JSON body alongside `X-Orca-Timestamp` (Unix epoch seconds).
+  - Fires from the `await` handler on terminal worker states: `worker_done`
+    (`event: "worker_done"`, or `event: "worker_failed"` when
+    `outcome === "failed"`), `question`, and `escalation`, posting
+    `{ event, run_id, task_id, dispatch_id, outcome, subject, body, worker_done_at }`.
+  - Never fires for `rejected_worker_done` or `fake_worker_done`, and
+    deduplicates per `deliveryId` (bounded in-memory set with message-id
+    fallback) so repeated awaits for the same delivery never double-post.
+  - Strictly non-blocking (fire-and-forget from `await`, never awaited on the
+    await/release path), 5s per-attempt timeout (`AbortSignal.timeout(5000)`),
+    at most 1 retry on network/timeout/5xx/429/408 errors, and failures are
+    logged to stderr only (with raw URL and secret stripped) — a webhook
+    failure never fails a run or blocks release.
+
+- **`webhook-test` MCP action (`dispatch` tier).**
+  `orca{ action: "webhook-test" }` sends a synthetic `webhook_test` event to
+  `ORCA_BRIDGE_WEBHOOK_URL` so hosts can verify connectivity and HMAC signing
+  without running a worker. Returns a structured error (`webhook_not_configured`
+  or `webhook_url_invalid`, never a fake success) when no valid webhook URL is
+  configured. Registered in `lib/toolsets.mjs` (`dispatch` tier) and
+  `lib/audit.mjs` (`ACTION_ANNOTATIONS` + `resolveOrcaAction`).
+
+- **Webhook status in `health` output (compact and verbose).**
+  `action="health"` now includes a `webhook` field reporting
+  `{ configured: false }` when unset or
+  `{ configured: true, url: "<scheme>//<host><prefix>***", signed: true|false }`
+  when configured — never exposing the full URL or signing secret.
+
 ## 0.3.9 — 2026-12-07
 
 ### Fixed
